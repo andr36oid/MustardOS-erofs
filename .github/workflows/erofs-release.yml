@@ -10,9 +10,8 @@ name: EROFS release
 # releases on the same day would get the same version: then only the first one
 # can be converted (the second run stops because the release tag exists).
 #
-# The release carries the upstream source bundle unchanged next to the image:
-# the image holds GPL software, and its corresponding source has to travel
-# with it.
+# The release carries only the EROFS image, its manifest.json and SHA256SUMS.
+# The port's source and everything else stays in the upstream release.
 on:
   workflow_dispatch:
     inputs:
@@ -81,31 +80,24 @@ jobs:
           if gh release view "$VERSION-erofs${{ inputs.revision }}" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             echo "release $VERSION-erofs${{ inputs.revision }} exists already: raise the revision" >&2; exit 1
           fi
-      - name: Download and check the image and the source
+      - name: Download and check the image
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p "$W/dl" "$W/src" && cd "$W/dl"
+          mkdir -p "$W/dl" && cd "$W/dl"
           tag="${{ inputs.tag }}"
           name="MustardOS-R36S-port-$tag"
           gh release download "$tag" --repo "$UPSTREAM" --dir . --pattern "$name.img.xz" --pattern "$name.img.xz.sha256"
-          gh release download "$tag" --repo "$UPSTREAM" --dir "$W/src" --pattern "$name-source-*.zip" --pattern "$name-source-*.zip.sha256"
           [ -f "$name.img.xz" ] || { echo "no $name.img.xz in the upstream release" >&2; exit 1; }
-          [ -n "$(ls "$W/src"/*.zip 2>/dev/null)" ] || { echo "no source bundle in the upstream release" >&2; exit 1; }
           # GitHub publishes a sha256 for every release file: compare. Upstream
           # also ships its own .sha256 files: they have to agree as well.
           jq -r '.assets[] | select(.digest != null) | "\(.digest | sub("^sha256:"; ""))  \(.name)"' "$W/release.json" > "$W/digests"
-          for f in * "$W"/src/*; do
-            grep -q -F "  ${f##*/}" "$W/digests" || { echo "GitHub lists no sha256 for ${f##*/}" >&2; exit 1; }
+          for f in *; do
+            grep -q -F "  $f" "$W/digests" || { echo "GitHub lists no sha256 for $f" >&2; exit 1; }
           done
           sha256sum -c "$W/digests" --ignore-missing
-          (cd "$W/src" && sha256sum -c "$W/digests" --ignore-missing)
           [ "$(cut -d' ' -f1 "$name.img.xz.sha256")" = "$(sha256sum "$name.img.xz" | cut -d' ' -f1)" ] ||
             { echo "the image does not match upstream's .sha256" >&2; exit 1; }
-          for s in "$W"/src/*.zip.sha256; do
-            [ "$(cut -d' ' -f1 "$s")" = "$(sha256sum "${s%.sha256}" | cut -d' ' -f1)" ] ||
-              { echo "${s##*/} does not match" >&2; exit 1; }
-          done
           python3 -I - <<'PY' >> "$GITHUB_ENV"
           import hashlib, json, os
           assets = []
@@ -149,9 +141,6 @@ jobs:
           sudo --preserve-env=UPSTREAM,UPSTREAM_TAG,UPSTREAM_ASSETS,DISTRIBUTION,IMAGE_PREFIX bash erofs/convert.sh "$W/img/mustardos.img" "$W/out" "$VERSION" "${{ inputs.revision }}"
           sudo chown -R "$USER" "$W/out"
           rm -f "$W/img/mustardos.img"
-          # The corresponding source goes into the same release, unchanged.
-          mv "$W"/src/* "$W/out/"
-          (cd "$W/out" && sha256sum -- $(ls | grep -v -x SHA256SUMS) > SHA256SUMS)
           ls -la "$W/out"
       - name: Publish
         env:
@@ -161,10 +150,6 @@ jobs:
           [ "${{ inputs.prerelease }}" = "true" ] && flag="--prerelease"
           cat > "$W/notes" <<EOF
           The root filesystem of the unofficial MustardOS port for the R36S/R35S, release ${{ inputs.tag }} of $UPSTREAM (published $UPSTREAM_DAY), unchanged, as a compressed read-only EROFS image for andr36oid. Packed with xz; manifest.json lists files, sizes and checksums.
-
-          This port is not made, approved or supported by the MustardOS team. Ask about it in the port's own issues, never on MustardOS channels. Some parts are licensed for non-commercial use only: do not sell this image or bundle it with a commercial product. Licences and credits of every part are in /usr/share/muos-r35s/THIRD-PARTY.txt inside the image and in docs/LICENSING.md of the port.
-
-          The complete corresponding source of this release, as published by the port, is attached unchanged (the source zip files: unzip all into one folder, SHA256SUMS inside).
           EOF
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" $flag \
             --title "MustardOS (R36S port) $VERSION as EROFS (revision ${{ inputs.revision }})" \
