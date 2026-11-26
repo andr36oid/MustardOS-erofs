@@ -1,0 +1,172 @@
+name: EROFS release
+
+# Started by hand for one release of the MustardOS port for the R36S/R35S
+# (laurorual/MustardOS-R36S-port). That port is unofficial: it is not made or
+# supported by the MustardOS team. Publishing the result is what declares that
+# version usable.
+#
+# Upstream tags are versions (v1.0.0); andr36oid keeps versions as MMDDYYYY, so
+# the version here is the date upstream published the release. Two upstream
+# releases on the same day would get the same version: then only the first one
+# can be converted (the second run stops because the release tag exists).
+#
+# The release carries the upstream source bundle unchanged next to the image:
+# the image holds GPL software, and its corresponding source has to travel
+# with it.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: MustardOS-R36S-port release tag (for example v1.0.0)
+        required: true
+      revision:
+        description: Our revision of this conversion (raise it to publish again)
+        required: true
+        default: "1"
+      prerelease:
+        description: Publish as a pre-release (installers only take full releases)
+        type: boolean
+        default: true
+      upstream_prerelease:
+        description: Also accept an upstream pre-release (rc builds)
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM: laurorual/MustardOS-R36S-port
+  DISTRIBUTION: MustardOS
+  UPSTREAM_TAG: ${{ inputs.tag }}
+  IMAGE_PREFIX: MustardOS_R36S
+
+jobs:
+  convert:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: erofs
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq erofs-utils e2fsprogs attr fdisk xz-utils
+          sudo modprobe erofs
+          sudo mkdir -p /mnt/w && sudo chown "$USER" /mnt/w
+          echo "W=/mnt/w" >> "$GITHUB_ENV"
+          df -h / /mnt
+      - name: Work out the version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ inputs.tag }}"
+          case $tag in v[0-9]*) ;; *) echo "tag must look like v1.0.0" >&2; exit 1 ;; esac
+          gh api "repos/$UPSTREAM/releases/tags/$tag" > "$W/release.json"
+          python3 -I - "$W/release.json" "${{ inputs.upstream_prerelease }}" <<'PY' > "$W/version.env"
+          import json, sys
+          r = json.load(open(sys.argv[1]))
+          if r.get("draft"):
+              sys.exit("upstream release is a draft")
+          if r.get("prerelease") and sys.argv[2] != "true":
+              sys.exit("upstream release is a pre-release; set upstream_prerelease to take it")
+          day = r["published_at"][:10]          # YYYY-MM-DD
+          y, m, d = day.split("-")
+          print("VERSION=%s%s%s" % (m, d, y))
+          print("UPSTREAM_DAY=" + day)
+          PY
+          cat "$W/version.env" >> "$GITHUB_ENV"
+          . "$W/version.env"
+          echo "RELEASE_TAG=$VERSION-erofs${{ inputs.revision }}" >> "$GITHUB_ENV"
+          if gh release view "$VERSION-erofs${{ inputs.revision }}" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "release $VERSION-erofs${{ inputs.revision }} exists already: raise the revision" >&2; exit 1
+          fi
+      - name: Download and check the image and the source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$W/dl" "$W/src" && cd "$W/dl"
+          tag="${{ inputs.tag }}"
+          name="MustardOS-R36S-port-$tag"
+          gh release download "$tag" --repo "$UPSTREAM" --dir . --pattern "$name.img.xz" --pattern "$name.img.xz.sha256"
+          gh release download "$tag" --repo "$UPSTREAM" --dir "$W/src" --pattern "$name-source-*.zip" --pattern "$name-source-*.zip.sha256"
+          [ -f "$name.img.xz" ] || { echo "no $name.img.xz in the upstream release" >&2; exit 1; }
+          [ -n "$(ls "$W/src"/*.zip 2>/dev/null)" ] || { echo "no source bundle in the upstream release" >&2; exit 1; }
+          # GitHub publishes a sha256 for every release file: compare. Upstream
+          # also ships its own .sha256 files: they have to agree as well.
+          jq -r '.assets[] | select(.digest != null) | "\(.digest | sub("^sha256:"; ""))  \(.name)"' "$W/release.json" > "$W/digests"
+          for f in * "$W"/src/*; do
+            grep -q -F "  ${f##*/}" "$W/digests" || { echo "GitHub lists no sha256 for ${f##*/}" >&2; exit 1; }
+          done
+          sha256sum -c "$W/digests" --ignore-missing
+          (cd "$W/src" && sha256sum -c "$W/digests" --ignore-missing)
+          [ "$(cut -d' ' -f1 "$name.img.xz.sha256")" = "$(sha256sum "$name.img.xz" | cut -d' ' -f1)" ] ||
+            { echo "the image does not match upstream's .sha256" >&2; exit 1; }
+          for s in "$W"/src/*.zip.sha256; do
+            [ "$(cut -d' ' -f1 "$s")" = "$(sha256sum "${s%.sha256}" | cut -d' ' -f1)" ] ||
+              { echo "${s##*/} does not match" >&2; exit 1; }
+          done
+          python3 -I - <<'PY' >> "$GITHUB_ENV"
+          import hashlib, json, os
+          assets = []
+          for name in sorted(os.listdir(".")):
+              h = hashlib.sha256()
+              with open(name, "rb") as f:
+                  for block in iter(lambda: f.read(1 << 20), b""):
+                      h.update(block)
+              assets.append({"name": name, "size": os.path.getsize(name), "sha256": h.hexdigest()})
+          print("UPSTREAM_ASSETS=" + json.dumps(assets))
+          PY
+      - name: Unpack the disk image
+        run: |
+          cd "$W/dl"
+          mkdir -p "$W/img"
+          xz -t ./*.img.xz
+          xz -dc ./*.img.xz > "$W/img/mustardos.img"
+          rm -f ./*.img.xz
+          # The port's card: p1 FAT (boot), p2 ext4 "ROOTFS" (the system),
+          # p3 ext4 "MUOSDATA" (empty user data). convert.sh takes the first
+          # Linux partition; make sure that is the ROOTFS one.
+          python3 -I - "$W/img/mustardos.img" <<'PY'
+          import struct, sys
+          f = open(sys.argv[1], "rb"); mbr = f.read(512)
+          for i in range(4):
+              e = mbr[446 + 16 * i:462 + 16 * i]
+              if e[4] == 0x83:
+                  start = struct.unpack("<I", e[8:12])[0] * 512
+                  f.seek(start + 1024 + 56); magic = f.read(2)
+                  f.seek(start + 1024 + 120); label = f.read(16).split(b"\0")[0]
+                  if magic != b"\x53\xef" or label != b"ROOTFS":
+                      sys.exit("first Linux partition is not the ext4 ROOTFS (label %r)" % label)
+                  print("root filesystem: partition %d, ext4 ROOTFS" % (i + 1)); break
+          else:
+              sys.exit("no Linux partition in the image")
+          PY
+          ls -la "$W/img"
+      - name: Convert and verify
+        run: |
+          mkdir -p "$W/out"
+          sudo --preserve-env=UPSTREAM,UPSTREAM_TAG,UPSTREAM_ASSETS,DISTRIBUTION,IMAGE_PREFIX bash erofs/convert.sh "$W/img/mustardos.img" "$W/out" "$VERSION" "${{ inputs.revision }}"
+          sudo chown -R "$USER" "$W/out"
+          rm -f "$W/img/mustardos.img"
+          # The corresponding source goes into the same release, unchanged.
+          mv "$W"/src/* "$W/out/"
+          (cd "$W/out" && sha256sum -- $(ls | grep -v -x SHA256SUMS) > SHA256SUMS)
+          ls -la "$W/out"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flag=""
+          [ "${{ inputs.prerelease }}" = "true" ] && flag="--prerelease"
+          cat > "$W/notes" <<EOF
+          The root filesystem of the unofficial MustardOS port for the R36S/R35S, release ${{ inputs.tag }} of $UPSTREAM (published $UPSTREAM_DAY), unchanged, as a compressed read-only EROFS image for andr36oid. Packed with xz; manifest.json lists files, sizes and checksums.
+
+          This port is not made, approved or supported by the MustardOS team. Ask about it in the port's own issues, never on MustardOS channels. Some parts are licensed for non-commercial use only: do not sell this image or bundle it with a commercial product. Licences and credits of every part are in /usr/share/muos-r35s/THIRD-PARTY.txt inside the image and in docs/LICENSING.md of the port.
+
+          The complete corresponding source of this release, as published by the port, is attached unchanged (the source zip files: unzip all into one folder, SHA256SUMS inside).
+          EOF
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" $flag \
+            --title "MustardOS (R36S port) $VERSION as EROFS (revision ${{ inputs.revision }})" \
+            --notes-file "$W/notes" \
+            "$W"/out/*
